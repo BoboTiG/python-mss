@@ -24,6 +24,8 @@ if TYPE_CHECKING:
 Channels = Literal["BGRA", "BGR", "RGB", "RGBA"]
 Layout = Literal["HWC", "CHW"]
 
+_RGB_CONVERSION_CHUNK_PIXELS = 8_192
+
 
 class ScreenShot:
     """Screenshot object.
@@ -190,7 +192,7 @@ class ScreenShot:
             raw = self._raw
             # Slice contiguous bytes instead of strided memoryviews. Copying in
             # chunks keeps the temporary buffers small for large screenshots.
-            pixels_per_chunk = 8192
+            pixels_per_chunk = _RGB_CONVERSION_CHUNK_PIXELS
             for first_pixel in range(0, pixel_count, pixels_per_chunk):
                 last_pixel = min(first_pixel + pixels_per_chunk, pixel_count)
                 bgra = raw[first_pixel * 4 : last_pixel * 4].tobytes()
