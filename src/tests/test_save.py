@@ -39,7 +39,8 @@ def test_callback(mss_impl: Callable[..., MSS]) -> None:
     def on_exists(fname: str) -> None:
         file = Path(fname)
         if Path(file).is_file():
-            file.rename(f"{file.name}.old")
+            # replace() overwrites a leftover .old file on every OS; rename() raises FileExistsError on Windows.
+            file.replace(f"{file.name}.old")
 
     with mss_impl() as sct:
         filename = sct.shot(mon=0, output="mon0.png", callback=on_exists)
