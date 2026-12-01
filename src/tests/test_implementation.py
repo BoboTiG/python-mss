@@ -250,7 +250,11 @@ class TestEntryPoint:
 
     @pytest.mark.parametrize("coordinates", ["2,12,40,67", "40x67+12+2"])
     def test_coordinates_capture(self, with_cursor: bool, capsys: pytest.CaptureFixture, coordinates: str) -> None:
-        filename = Path("sct-2x12_40x67.png")
+        # Coordinates are relative to the selected monitor (monitor 0 by default: the whole virtual screen), whose
+        # origin is not 0,0 when a monitor sits left of or above the primary one.
+        with mss.MSS() as sct:
+            origin = sct.monitors[0]
+        filename = Path(f"sct-{origin.top + 2}x{origin.left + 12}_40x67.png")
         for opt in ("-c", "--coordinates"):
             self._run_main(with_cursor, opt, coordinates)
             captured = capsys.readouterr()
