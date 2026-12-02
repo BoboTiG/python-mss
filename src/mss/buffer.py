@@ -161,6 +161,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import ClassVar
 
     from typing_extensions import Buffer
 
@@ -189,15 +190,30 @@ class _FinalizingBufferIntermediate:
     It is not appropriate for other uses!
     """
 
+    _pending: ClassVar[dict[int, tuple[memoryview, Callable[[], object]]]] = {}
+
     def __init__(self, data: Buffer, finalizer: Callable) -> None:
         self._mv: memoryview | None = memoryview(data)
-        self._finalizer = finalizer
+        self._finalizer: Callable | None = finalizer
         # The remainder of these shouldn't be necessary.  As a consequence of the __buffer__ contract and the
         # implementation of finalizing_buffer, only one call to __buffer__ and one call to __release_buffer__ should be
         # made, and never simultaneously.  But we still include them out of an abundance of caution.
         self._buffer_invoked = False
         self._release_invoked = False
         self._lock = Lock()
+
+    def __del__(self) -> None:
+        # When GC breaks a reference cycle containing this object while a memoryview still exports it, tp_clear may wipe
+        # instance attributes before __release_buffer__ runs.  Stash the view and finalizer on the class until the
+        # memoryview releases the buffer.
+        if getattr(self, "_buffer_invoked", False) and not getattr(self, "_release_invoked", True):
+            mv = getattr(self, "_mv", None)
+            finalizer = getattr(self, "_finalizer", None)
+            if mv is not None and finalizer is not None:
+                self._pending[id(self)] = (mv, finalizer)
+                self._mv = None
+                self._finalizer = None
+                self._release_invoked = True
 
     def __buffer__(self, _flags: int) -> memoryview:
         with self._lock:
@@ -207,7 +223,18 @@ class _FinalizingBufferIntermediate:
         return self._mv
 
     def __release_buffer__(self, _buffer: memoryview) -> None:
-        with self._lock:
+        pending_map = getattr(self, "_pending", None)
+        pending = pending_map.pop(id(self), None) if pending_map is not None else None
+        if pending is not None:
+            mv, finalizer = pending
+            mv.release()
+            finalizer()
+            return
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            _buffer.release()
+            return
+        with lock:
             assert not self._release_invoked, "Buffer can only be released once"  # noqa: S101
             self._release_invoked = True
         assert self._mv is not None, "Buffer has already been released"  # noqa: S101
@@ -216,7 +243,10 @@ class _FinalizingBufferIntermediate:
         # buffers.)
         self._mv.release()
         self._mv = None  # Extra-defensive
-        self._finalizer()
+        finalizer = self._finalizer
+        self._finalizer = None
+        assert finalizer is not None  # noqa: S101
+        finalizer()
 
 
 def finalizing_buffer(data: Buffer, finalizer: Callable) -> memoryview:
