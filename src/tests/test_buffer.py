@@ -168,7 +168,7 @@ def test_tree() -> None:
     #      \- array_shaped
     #           \- img
     base = finalizing_buffer(data, finalizer)
-    array = np.frombuffer(base, dtype=np.uint8)
+    array: np.ndarray[tuple[int], np.dtype[np.uint8]] = np.frombuffer(base, dtype=np.uint8)
     array_shaped = array.reshape((320, 200, 4))
     mv = memoryview(array)
     img = Image.frombuffer("RGBA", (320, 200), array_shaped, "raw", "RGBA", 0, 1)

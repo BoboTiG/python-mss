@@ -246,7 +246,7 @@ class ScreenShot:
 
         import numpy as np  # noqa: PLC0415
 
-        rv = np.frombuffer(self._raw, dtype=np.uint8).reshape((self.height, self.width, 4))
+        rv: np.ndarray = np.frombuffer(self._raw, dtype=np.uint8).reshape((self.height, self.width, 4))
 
         if channels == "BGRA":
             pass
