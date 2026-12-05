@@ -27,10 +27,14 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: |
-          python -m pip install -U pip 
+          python -m pip install -U pip
           python -m pip install -e '.[dev]'
       - name: Check
         run: ./check.sh
+      - name: Verify code is unchanged by checks
+        # Override the default "success()" test: even if check.sh fails, we may still want to log the diffs.
+        if: ${{ !cancelled() }}
+        run: git --no-pager diff --exit-code --color
 
   documentation:
     name: Documentation
@@ -50,39 +54,63 @@ jobs:
           sphinx-build -d docs docs/source docs_out --color -W -bhtml
 
   tests:
-    name: "${{ matrix.os.emoji }} ${{ matrix.python.name }}"
+    name: ${{ matrix.os.emoji }} CPython ${{ matrix.python }}${{ matrix.pytorch && ' +Torch' || '' }}${{ matrix.tensorflow && ' +TF' || '' }}
     runs-on: ${{ matrix.os.runs-on }}
     strategy:
       fail-fast: false
       matrix:
         os:
           - emoji: 🐧
-            name: linux
-            runs-on: [ubuntu-latest]
+            runs-on: ubuntu-latest
           - emoji: 🍎
-            name: macos
-            runs-on: [macos-latest]
+            runs-on: macos-latest
+          - emoji: 🍎🔵
+            runs-on: macos-26-intel
           - emoji: 🪟
-            name: windows
-            runs-on: [windows-latest]
-        python:
-          - name: CPython 3.10
-            runs-on: "3.10"
-          - name: CPython 3.11
-            runs-on: "3.11"
-          - name: CPython 3.12
-            runs-on: "3.12"
-          - name: CPython 3.13
-            runs-on: "3.13"
-          - name: CPython 3.14
-            runs-on: "3.14"
-          - name: CPython 3.15
-            runs-on: "3.15-dev"
+            runs-on: windows-latest
+          - emoji: 🪟💪
+            runs-on: windows-11-arm
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+        exclude:
+          # Python 3.10 doesn't support Windows ARM64.
+          - os: { runs-on: "windows-11-arm" }
+            python: "3.10"
+        # We use the include: section to manage the tensorflow and pytorch tags.
+        include:
+          # Add default tensorflow and pytorch "true" tags for all jobs; we'll change them as needed in the
+          # subsequent rules.  (These are processed in order.)
+          - tensorflow: true
+            pytorch: true
+          # Windows ARM64 only supports PyTorch up to Python 3.13.
+          - os: { runs-on: "windows-11-arm" }
+            python: "3.14"
+            pytorch: false
+          - os: { runs-on: "windows-11-arm" }
+            python: "3.15"
+            pytorch: false
+          # TensorFlow doesn't support Windows ARM64.
+          - os: { runs-on: "windows-11-arm" }
+            tensorflow: false
+          # TensorFlow doesn't support Python 3.15.
+          - python: "3.15"
+            tensorflow: false
+          # The PyTorch version supported by macOS (2.2.2) on Intel doesn't support at least one of the features we
+          # use (get_default_device).
+          - os: { runs-on: "macos-26-intel" }
+            pytorch: false
+          # macOS on Intel doesn't TensorFlow after 3.12.
+          - os: { runs-on: "macos-26-intel" }
+            python: "3.13"
+            tensorflow: false
+          - os: { runs-on: "macos-26-intel" }
+            python: "3.14"
+            tensorflow: false
+
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python.runs-on }}
+          python-version: ${{ matrix.python }}
           cache: pip
           check-latest: true
       - name: Install dependencies
@@ -90,24 +118,17 @@ jobs:
           python -m pip install -U pip
           python -m pip install -e '.[dev,tests]'
 
-      # We don't include PyTorch or TensorFlow in the dependencies.  This is partly because they are large and not
-      # needed for most users.  But it's mostly because the right way to install them depends a lot on the user's
-      # needs (such as GPU support) and OS.
-
-      # The PyPI versions of PyTorch for Linux include CUDA for Linux, so we use an index with a CPU-only version there.
-      # For the other OSs, the PyPI versions are CPU-only.
-      - name: Install PyTorch (Linux CPU)
-        if: matrix.os.name == 'linux'
+      # Install PyTorch and TensorFlow.
+      #
+      # We don't include PyTorch or TensorFlow in the pyproject-mananged dependencies.  This is partly because they
+      # are large and not needed for most users.  But it's mostly because the right way to install them depends a lot
+      # on the user's needs (such as GPU support) and OS.
+      - name: Install PyTorch
+        if: matrix.pytorch
         run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - name: Install PyTorch (macOS/Windows)
-        if: matrix.os.name != 'linux' && matrix.python.runs-on != '3.15-dev'
-        run: python -m pip install torch
-      # TensorFlow stable (as of this June 2026) only supports up to Python 3.12; see
-      # https://www.tensorflow.org/install/pip#software_requirements
-      - name: Install TensorFlow (Python 3.10-3.12)
-        if: contains(fromJSON('["3.10", "3.11", "3.12"]'), matrix.python.runs-on)
+      - name: Install TensorFlow
+        if: matrix.tensorflow
         run: python -m pip install tensorflow
-
       - name: Tests
         timeout-minutes: 10
         run: python -m pytest
