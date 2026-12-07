@@ -14,6 +14,7 @@ from tests.thread_helpers import run_threads
 
 try:
     import mss.windows
+    from mss.windows import gdi
     from mss.windows.gdi import MSSImplGdi, _check_result, _check_result_with_last_error
 except ImportError:
     pytestmark = pytest.mark.skip
@@ -201,3 +202,84 @@ def test_thread_safety_regions() -> None:
         lambda: run_child_thread_bbox(100, (0, 0, 100, 100)),
         lambda: run_child_thread_bbox(100, (0, 0, 50, 1)),
     )
+
+
+class _FakeSetThreadDpiContext:
+    """Records calls to ``SetThreadDpiAwarenessContext`` and returns canned previous contexts."""
+
+    def __init__(self, results: list[int | None]) -> None:
+        self.calls: list[int] = []
+        self._results = results
+
+    def __call__(self, context: int) -> int | None:
+        self.calls.append(context)
+        return self._results.pop(0) if self._results else 1
+
+
+def _impl_with_dpi_setter(setter: object) -> MSSImplGdi:
+    impl = MSSImplGdi.__new__(MSSImplGdi)
+    impl._set_thread_dpi_context = setter  # type: ignore[assignment]
+    return impl
+
+
+def test_per_monitor_dpi_sets_and_restores_thread_context() -> None:
+    """Issue #219: the thread is per-monitor DPI aware (V2) inside the block, and restored afterwards."""
+    previous = 0x12
+    setter = _FakeSetThreadDpiContext([previous])
+    impl = _impl_with_dpi_setter(setter)
+
+    with impl._per_monitor_dpi():
+        assert setter.calls == [gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2]
+
+    assert setter.calls == [gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, previous]
+
+
+def test_per_monitor_dpi_restores_thread_context_on_error() -> None:
+    previous = 0x12
+    setter = _FakeSetThreadDpiContext([previous])
+    impl = _impl_with_dpi_setter(setter)
+
+    with pytest.raises(RuntimeError), impl._per_monitor_dpi():
+        raise RuntimeError
+
+    assert setter.calls[-1] == previous
+
+
+def test_per_monitor_dpi_falls_back_to_v1() -> None:
+    """Before Windows 10 1703, the V2 context is rejected (NULL): fall back to per-monitor V1."""
+    previous = 0x12
+    setter = _FakeSetThreadDpiContext([None, previous])
+    impl = _impl_with_dpi_setter(setter)
+
+    with impl._per_monitor_dpi():
+        pass
+
+    assert setter.calls == [
+        gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+        previous,
+    ]
+
+
+def test_per_monitor_dpi_without_api_is_noop() -> None:
+    """On Windows versions without ``SetThreadDpiAwarenessContext`` nothing is called."""
+    impl = _impl_with_dpi_setter(None)
+    with impl._per_monitor_dpi():
+        pass
+
+
+def test_monitors_restore_thread_dpi_context() -> None:
+    """``monitors()`` must leave the caller's thread DPI awareness unchanged."""
+    user32 = ctypes.WinDLL("user32")
+    try:
+        get_ctx = user32.GetThreadDpiAwarenessContext
+        are_equal = user32.AreDpiAwarenessContextsEqual
+    except AttributeError:
+        pytest.skip("Thread DPI awareness contexts need Windows 10 1607+")
+    get_ctx.restype = ctypes.c_void_p
+    are_equal.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+    before = get_ctx()
+    with mss.MSS() as sct:
+        assert len(sct.monitors) >= 2  # The "all monitors" entry plus at least one monitor.
+    assert are_equal(before, get_ctx())
