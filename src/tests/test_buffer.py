@@ -3,6 +3,11 @@ Source: https://github.com/BoboTiG/python-mss.
 """
 
 import gc
+import mmap as mmap_mod
+import sys
+from functools import partial
+from threading import RLock
+from unittest.mock import Mock
 
 import pytest
 
@@ -219,3 +224,105 @@ def test_intermediate_enforces_single_use() -> None:
         intermediate.__buffer__(0)
 
     assert finalizer_calls == 1
+
+
+@pytest.mark.skipif(not FAST_PATH_AVAILABLE, reason="Covers behavior only present in Python 3.12+")
+def test_finalizing_buffer_cycle_collection_runs_finalizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Collecting a reference cycle containing the view must still finalize without errors."""
+    unraisable: list[sys.UnraisableHookArgs] = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+
+    mm = mmap_mod.mmap(-1, 4096)
+    finalizer_calls = 0
+
+    def finalizer() -> None:
+        nonlocal finalizer_calls
+        finalizer_calls += 1
+        mm.close()
+
+    view = finalizing_buffer(memoryview(mm)[:16], finalizer)
+    cycle: list[object] = [view]
+    cycle.append(cycle)
+    del view, cycle
+    gc.collect()
+
+    assert unraisable == []
+    assert finalizer_calls == 1
+    assert mm.closed
+
+
+@pytest.mark.skipif(not FAST_PATH_AVAILABLE, reason="Covers behavior only present in Python 3.12+")
+def test_xshm_release_after_gc_clear_issue_561(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression test for issue #561: GC clearing MSSImplXShmGetImage before buffer release."""
+    monkeypatch.setattr(mmap_mod, "PROT_READ", 1, raising=False)
+    monkeypatch.setattr(mmap_mod, "PROT_WRITE", 2, raising=False)
+
+    from mss.linux import xcb  # noqa: PLC0415
+    from mss.linux.xshmgetimage import MSSImplXShmGetImage, _ShmSlot  # noqa: PLC0415
+
+    unraisable: list[sys.UnraisableHookArgs] = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+
+    mm = mmap_mod.mmap(-1, 4096)
+    slot = _ShmSlot(shmseg=xcb.ShmSeg(1), buf=mm, size=4096)
+
+    impl = MSSImplXShmGetImage.__new__(MSSImplXShmGetImage)
+    impl._shm_lock = RLock()
+    impl._free_shm_slots = []
+    impl._shm_closed = True
+    impl._closing_conn = True
+    impl.conn = None
+
+    view = finalizing_buffer(memoryview(mm)[:16], partial(impl._release_shm_slot, slot))
+    # Promote impl/view/slot to gen 2 so tp_clear runs on impl before the cycle list drops view.
+    gc.collect()
+
+    cycle: list[object] = [impl, view]
+    cycle.append(cycle)
+    del impl, view, cycle, slot
+    gc.collect()
+
+    assert unraisable == []
+    assert mm.closed
+
+
+def test_xshm_destroy_during_shutdown_skips_detach(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Destroying a slot during interpreter shutdown must close the buffer without detaching."""
+    monkeypatch.setattr(mmap_mod, "PROT_READ", 1, raising=False)
+    monkeypatch.setattr(mmap_mod, "PROT_WRITE", 2, raising=False)
+
+    from mss.linux import xcb  # noqa: PLC0415
+    from mss.linux.xshmgetimage import MSSImplXShmGetImage, _ShmSlot  # noqa: PLC0415
+
+    detach_mock = Mock()
+    monkeypatch.setattr(xcb, "shm_detach", detach_mock)
+    monkeypatch.setattr(sys, "is_finalizing", lambda: True)
+
+    mm = mmap_mod.mmap(-1, 4096)
+    slot = _ShmSlot(shmseg=xcb.ShmSeg(1), buf=mm, size=4096)
+
+    impl = MSSImplXShmGetImage.__new__(MSSImplXShmGetImage)
+    impl._shm_lock = RLock()
+    impl._free_shm_slots = []
+    impl._shm_closed = True
+    impl._closing_conn = False
+    impl.conn = xcb.Connection()
+
+    impl._release_shm_slot(slot)
+
+    detach_mock.assert_not_called()
+    assert mm.closed
+    assert slot.buf is None
+
+
+@pytest.mark.skipif(not FAST_PATH_AVAILABLE, reason="Covers behavior only present in Python 3.12+")
+def test_intermediate_release_when_cleared_releases_inner_buffer() -> None:
+    """If instance and pending state are cleared during shutdown, releasing still frees the inner view."""
+    mm = mmap_mod.mmap(-1, 4096)
+    intermediate = _FinalizingBufferIntermediate(memoryview(mm)[:16], lambda: None)
+    view = intermediate.__buffer__(0)
+    intermediate.__dict__.clear()
+
+    intermediate.__release_buffer__(view)
+    mm.close()
+    assert mm.closed

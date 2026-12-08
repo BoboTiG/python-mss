@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import enum
 import os
+import sys
 from dataclasses import dataclass
 from functools import partial
 from mmap import PROT_READ, PROT_WRITE, mmap  # type: ignore[attr-defined]
@@ -177,20 +178,25 @@ class MSSImplXShmGetImage(MSSImplXCBBase):
         skip explicit detach and let the server clean up the SHM
         resources when the connection is closed.
         """
-        if slot.buf is None:
+        buf = getattr(slot, "buf", None)
+        if buf is None:
             return
-        with self._shm_lock:
-            # If we're about to close the X connection, there's no need to explicitly tell the server about the
-            # detaches.  What's more, the connection might be in an error state.  We'll let the server detach all the
-            # segments at once when we disconnect.  However, if we're destroying our SHM slots because XShmGetImage was
-            # for some reason found to be unsuitable after we created them, then we should be nice and let the server
-            # clean up resources.
-            if not self._closing_conn:
-                assert self.conn is not None  # noqa: S101  For MyPy
-                # One possibility might be to make this a best-effort shutdown, not a hard failure.  However, I
-                # generally don't like suppressing errors if there's not a compelling reason.
-                xcb.shm_detach(self.conn, slot.shmseg)
-        slot.buf.close()
+        lock = getattr(self, "_shm_lock", None)
+        if lock is not None:
+            with lock:
+                # If we're about to close the X connection, there's no need to explicitly tell the server about the
+                # detaches.  What's more, the connection might be in an error state.  We'll let the server detach all
+                # the segments at once when we disconnect.  However, if we're destroying our SHM slots because
+                # XShmGetImage was for some reason found to be unsuitable after we created them, then we should be nice
+                # and let the server clean up resources.
+                if not getattr(self, "_closing_conn", True):
+                    conn = getattr(self, "conn", None)
+                    # Skip XCB detach during interpreter shutdown because module globals in xcb/xcbgen may be cleared.
+                    if conn is not None and xcb is not None and sys is not None and not sys.is_finalizing():
+                        # One possibility might be to make this a best-effort shutdown, not a hard failure.  However, I
+                        # generally don't like suppressing errors if there's not a compelling reason.
+                        xcb.shm_detach(conn, slot.shmseg)
+        buf.close()
         slot.buf = None
 
     def _acquire_shm_slot(self, required_size: int) -> _ShmSlot:
@@ -221,11 +227,15 @@ class MSSImplXShmGetImage(MSSImplXCBBase):
         This is called by the finalizer.  It might be called during
         grab, if a copy is needed, or at any time later.
         """
-        with self._shm_lock:
-            if not self._shm_closed:
-                self._free_shm_slots.append(slot)
-                return
-        # SHM is already closed.  Destroy the slot now.
+        lock = getattr(self, "_shm_lock", None)
+        if lock is not None:
+            with lock:
+                if not getattr(self, "_shm_closed", True):
+                    free_slots = getattr(self, "_free_shm_slots", None)
+                    if free_slots is not None:
+                        free_slots.append(slot)
+                        return
+        # SHM is already closed (or cleared during GC/shutdown).  Destroy the slot now.
         self._destroy_shm_slot(slot)
 
     def _cleanup_shm_slots(self) -> None:
