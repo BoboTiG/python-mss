@@ -107,6 +107,10 @@ any of several methods:
 * :py:attr:`mss.ScreenShot.pixels`: A 2d array (list of lists) of ``(R, G, B)`` tuples.
 * :py:meth:`mss.ScreenShot.pixel`: Access ``(R, G, B)`` tuples of a particular x, y coordinate.
 
+The first access to :py:attr:`mss.ScreenShot.rgb` converts pixels in chunks of 8,192. You can edit the
+``_RGB_CONVERSION_CHUNK_PIXELS`` constant in ``src/mss/screenshot.py`` to benchmark different chunk sizes in a
+local checkout. Smaller chunks use less temporary memory, and conversion time varies with the chunk size.
+
 Often, though, you'll export screenshot data to a different framework.  You can often do this by passing the
 :py:attr:`mss.ScreenShot.bgra` data to the framework's appropriate function.  MSS also provides easy-to-use methods to
 work with many popular frameworks:
