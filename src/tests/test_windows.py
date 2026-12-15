@@ -4,7 +4,12 @@ Source: https://github.com/BoboTiG/python-mss.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import json
+import subprocess
+import sys
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -12,8 +17,12 @@ import mss
 from mss.exception import ScreenShotError
 from tests.thread_helpers import run_threads
 
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
 try:
     import mss.windows
+    from mss.windows import gdi
     from mss.windows.gdi import MSSImplGdi, _check_result, _check_result_with_last_error
 except ImportError:
     pytestmark = pytest.mark.skip
@@ -201,3 +210,179 @@ def test_thread_safety_regions() -> None:
         lambda: run_child_thread_bbox(100, (0, 0, 100, 100)),
         lambda: run_child_thread_bbox(100, (0, 0, 50, 1)),
     )
+
+
+class _FakeSetThreadDpiContext:
+    """Records calls to ``SetThreadDpiAwarenessContext`` and returns canned previous contexts."""
+
+    def __init__(self, results: list[int | None]) -> None:
+        self.calls: list[int] = []
+        self._results = results
+
+    def __call__(self, context: int) -> int | None:
+        self.calls.append(context)
+        return self._results.pop(0) if self._results else 1
+
+
+def _impl_with_dpi_setter(
+    setter: object, context: int | None = gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+) -> MSSImplGdi:
+    impl = MSSImplGdi.__new__(MSSImplGdi)
+    impl._set_thread_dpi_context = setter  # type: ignore[assignment]
+    impl._thread_dpi_context = context
+    return impl
+
+
+def test_per_monitor_dpi_sets_and_restores_thread_context() -> None:
+    """Issue #219: the thread is per-monitor DPI aware inside the block, and restored afterwards."""
+    previous = 0x12
+    setter = _FakeSetThreadDpiContext([previous])
+    impl = _impl_with_dpi_setter(setter)
+
+    with impl._per_monitor_dpi():
+        assert setter.calls == [gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2]
+
+    assert setter.calls == [gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, previous]
+
+
+def test_per_monitor_dpi_restores_thread_context_on_error() -> None:
+    previous = 0x12
+    setter = _FakeSetThreadDpiContext([previous])
+    impl = _impl_with_dpi_setter(setter)
+
+    with pytest.raises(RuntimeError), impl._per_monitor_dpi():
+        raise RuntimeError
+
+    assert setter.calls[-1] == previous
+
+
+def test_per_monitor_dpi_uses_selected_context() -> None:
+    """The context chosen once in ``__init__()`` is used as is, without trying V2 first on every call."""
+    setter = _FakeSetThreadDpiContext([0x12])
+    impl = _impl_with_dpi_setter(setter, gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)
+
+    with impl._per_monitor_dpi():
+        pass
+
+    assert setter.calls[0] == gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE
+
+
+def test_per_monitor_dpi_raises_when_context_cannot_be_set() -> None:
+    """A NULL result from ``SetThreadDpiAwarenessContext`` must not silently yield scaled coordinates."""
+    setter = _FakeSetThreadDpiContext([None])
+    impl = _impl_with_dpi_setter(setter)
+
+    with pytest.raises(ScreenShotError, match="SetThreadDpiAwarenessContext"), impl._per_monitor_dpi():
+        pytest.fail("the block must not run")
+
+    assert setter.calls == [gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2]
+
+
+def test_per_monitor_dpi_without_api_is_noop() -> None:
+    """Without thread-level contexts nothing is called (``__init__()`` has already checked the process)."""
+    impl = _impl_with_dpi_setter(None, None)
+    with impl._per_monitor_dpi():
+        pass
+
+
+class _FakeUser32:
+    """Stands in for ``user32`` with a configurable set of valid DPI awareness contexts."""
+
+    def __init__(self, valid: set[int]) -> None:
+        self.IsValidDpiAwarenessContext = lambda context: context in valid
+
+
+def _select(valid: set[int], *, with_setter: bool = True) -> int | None:
+    impl = MSSImplGdi.__new__(MSSImplGdi)
+    impl.user32 = _FakeUser32(valid)  # type: ignore[assignment]
+    impl._set_thread_dpi_context = (lambda _context: 1) if with_setter else None  # type: ignore[assignment]
+    return impl._select_thread_dpi_context()
+
+
+@pytest.mark.parametrize(
+    ("valid", "with_setter", "expected"),
+    [
+        (
+            {gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+            True,
+            gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        ),
+        ({gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE}, True, gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE),
+        (set(), True, None),
+        ({gdi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2}, False, None),
+    ],
+)
+def test_select_thread_dpi_context(valid: set[int], with_setter: bool, expected: int | None) -> None:
+    """V2 is preferred, V1 is the fallback on Windows 10 1607-1702, and ``None`` means no thread-level context."""
+    assert _select(valid, with_setter=with_setter) == expected
+
+
+def test_grab_goes_through_per_monitor_dpi() -> None:
+    """``grab()`` and ``monitors()`` must run inside the per-monitor DPI context."""
+    events: list[str] = []
+
+    class Impl(MSSImplGdi):
+        @contextlib.contextmanager
+        def _per_monitor_dpi(self) -> Iterator[None]:
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+        def _grab(self, _region: object, /) -> bytearray:
+            events.append("grab")
+            return bytearray()
+
+        def _monitors(self) -> list:
+            events.append("monitors")
+            return []
+
+    impl = Impl.__new__(Impl)
+
+    impl.grab({"left": 0, "top": 0, "width": 1, "height": 1})
+    impl.monitors()
+
+    assert events == ["enter", "grab", "exit", "enter", "monitors", "exit"]
+
+
+_DPI_PROBE = """
+import ctypes, json, sys
+ctypes.windll.shcore.SetProcessDpiAwareness(int(sys.argv[1]))
+user32 = ctypes.WinDLL("user32")
+get_ctx = user32.GetThreadDpiAwarenessContext
+get_ctx.restype = ctypes.c_void_p
+are_equal = user32.AreDpiAwarenessContextsEqual
+are_equal.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+import mss
+before = get_ctx()
+with mss.MSS() as sct:
+    monitors = [dict(monitor) for monitor in sct.monitors]
+    sct.grab(sct.monitors[0])
+    unchanged = bool(are_equal(before, get_ctx()))
+print(json.dumps({"monitors": monitors, "unchanged": unchanged}))
+"""
+
+
+def _run_dpi_probe(process_awareness: int) -> dict:
+    result = subprocess.run(
+        [sys.executable, "-c", _DPI_PROBE, str(process_awareness)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("locked_awareness", [0, 1], ids=["unaware", "system_aware"])
+def test_locked_process_dpi_awareness(locked_awareness: int) -> None:
+    """Issue #219: with the process DPI mode locked by the host, ``MSS()`` still reports per-monitor coordinates.
+
+    Runs in a fresh process (an unmanifested ``python.exe``), so it does not depend on the other tests.  The caller's
+    thread DPI context must also be left unchanged by ``monitors`` and ``grab()``.
+    """
+    locked = _run_dpi_probe(locked_awareness)
+    per_monitor = _run_dpi_probe(2)  # Process-level per-monitor awareness: the reference geometry.
+
+    assert locked["unchanged"]
+    assert locked["monitors"] == per_monitor["monitors"]
