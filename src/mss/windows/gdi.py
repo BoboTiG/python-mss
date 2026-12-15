@@ -53,6 +53,7 @@ EDD_GET_DEVICE_INTERFACE_NAME = 0x00000001
 # DPI_AWARENESS_CONTEXT pseudo-handles (Windows 10 1607+; V2 needs 1703+).
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = -3
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+PROCESS_PER_MONITOR_DPI_AWARE = 2
 
 
 class BITMAPINFOHEADER(Structure):
@@ -211,6 +212,7 @@ class MSSImplGdi(MSSImplementation):
         "_dib_bits",
         "_region_width_height",
         "_set_thread_dpi_context",
+        "_thread_dpi_context",
         "gdi32",
         "user32",
     }
@@ -224,6 +226,8 @@ class MSSImplGdi(MSSImplementation):
         self._set_cfunctions()
         self._set_dpi_awareness()
         self._set_thread_dpi_context = self._get_set_thread_dpi_context()
+        self._thread_dpi_context = self._select_thread_dpi_context()
+        self._check_dpi_awareness()
 
         # Available instance-specific variables
         self._region_width_height: tuple[int, int] | None = None
@@ -282,6 +286,46 @@ class MSSImplGdi(MSSImplementation):
         func.restype = HANDLE
         return func
 
+    def _select_thread_dpi_context(self) -> int | None:
+        """Return the per-monitor DPI awareness context supported by this Windows version, or ``None``.
+
+        ``IsValidDpiAwarenessContext`` (Windows 10 1607+) is probed once here, so that ``grab()`` does not have to try
+        the V2 context and fall back to V1 on every call on systems older than Windows 10 1703.
+        """
+        if self._set_thread_dpi_context is None:
+            return None
+        is_valid = getattr(self.user32, "IsValidDpiAwarenessContext", None)
+        if is_valid is None:
+            return None
+        is_valid.argtypes = [HANDLE]
+        is_valid.restype = BOOL
+        for context in (DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE):
+            if is_valid(context):
+                return context
+        return None
+
+    def _process_is_per_monitor_dpi_aware(self) -> bool:
+        """Tell whether the process itself is per-monitor DPI aware (Windows 8.1+)."""
+        awareness = ctypes.c_int()
+        result = ctypes.windll.shcore.GetProcessDpiAwareness(None, ctypes.byref(awareness))
+        return result == 0 and awareness.value == PROCESS_PER_MONITOR_DPI_AWARE
+
+    def _check_dpi_awareness(self) -> None:
+        """Fail loudly if per-monitor DPI coordinates cannot be guaranteed.
+
+        The GDI backend works in physical desktop coordinates.  If the process is not per-monitor DPI aware (because
+        its DPI mode was already locked by the host) and no thread-level context is available either, Windows would
+        silently return scaled coordinates.
+        """
+        if self._thread_dpi_context is not None:
+            return
+        if sys.getwindowsversion()[:2] < (6, 3):
+            # Windows Vista, 7, 8 and Server 2012 only know "system DPI aware", which is what is requested above.
+            return
+        if not self._process_is_per_monitor_dpi_aware():
+            msg = "Unable to make the process per-monitor DPI aware; monitor coordinates would be scaled."
+            raise ScreenShotError(msg)
+
     @contextmanager
     def _per_monitor_dpi(self) -> Iterator[None]:
         """Make the calling thread per-monitor DPI aware for the duration of the block.
@@ -289,21 +333,24 @@ class MSSImplGdi(MSSImplementation):
         ``SetProcessDpiAwareness()`` fails with ``E_ACCESSDENIED`` when the process DPI mode was already set
         (by the host executable's manifest, a GUI toolkit, or an earlier call).  The process then stays
         system-DPI aware and Windows reports monitor sizes scaled by the primary monitor's DPI (issue #219).
-        A thread-level DPI context still works in that case, and restoring the previous context afterwards
-        leaves the host application's DPI behaviour untouched.
+        A thread-level DPI context still works in that case, and the previous thread context is restored
+        afterwards.  Note that the process-level setting made in ``__init__()`` is not undone: if the host did not
+        lock its DPI mode before ``MSS()`` was created, the process becomes per-monitor DPI aware.
         """
         set_context = self._set_thread_dpi_context
-        previous = None
-        if set_context is not None:
-            previous = set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
-            if not previous:
-                # V2 is unknown before Windows 10 1703: fall back to V1.
-                previous = set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE)
+        context = self._thread_dpi_context
+        if set_context is None or context is None:
+            # Nothing to do: ``_check_dpi_awareness()`` already ensured that the process is per-monitor aware.
+            yield
+            return
+        previous = set_context(context)
+        if not previous:
+            msg = "SetThreadDpiAwarenessContext() failed; monitor coordinates would be scaled."
+            raise ScreenShotError(msg)
         try:
             yield
         finally:
-            if previous:
-                set_context(previous)  # type: ignore[misc]
+            set_context(previous)
 
     def monitors(self) -> Monitors:
         with self._per_monitor_dpi():
