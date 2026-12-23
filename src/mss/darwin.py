@@ -107,7 +107,6 @@ CFUNCTIONS: CFunctions = {
     # Syntax: cfunction: (attr, argtypes, restype)
     "CGDataProviderCopyData": ("core", [c_void_p], c_void_p),
     "CGDisplayBounds": ("core", [c_uint32], CGRect),
-    "CGDisplayRotation": ("core", [c_uint32], c_double),
     "CFDataGetBytePtr": ("core", [c_void_p], POINTER(c_ubyte)),
     "CFDataGetLength": ("core", [c_void_p], c_long),
     "CFRelease": ("core", [c_void_p], None),
@@ -194,12 +193,6 @@ class MSSImplDarwin(MSSImplementation):
             rect = core.CGDisplayBounds(display)
             rect = core.CGRectStandardize(rect)
             width, height = rect.size.width, rect.size.height
-
-            # 0.0: normal
-            # 90.0: right
-            # -90.0: left
-            if core.CGDisplayRotation(display) in {90.0, -90.0}:
-                width, height = height, width
 
             monitors.append(
                 Monitor(

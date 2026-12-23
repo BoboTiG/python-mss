@@ -55,19 +55,24 @@ def test_implementation(monkeypatch: pytest.MonkeyPatch) -> None:
     with mss.MSS() as sct:
         assert isinstance(sct._impl, mss.darwin.MSSImplDarwin)  # For Mypy
 
-        # Test monitor's rotation
-        original = sct.monitors[1]
-        monkeypatch.setattr(sct._impl.core, "CGDisplayRotation", lambda _: -90.0)
-        sct._monitors = None
-        modified = sct.monitors[1]
-        assert original.width == modified.height
-        assert original.height == modified.width
-        monkeypatch.undo()
-
         # Test bad data retrieval
         monkeypatch.setattr(sct._impl.core, "CGWindowListCreateImage", lambda *_: None)
         with pytest.raises(ScreenShotError):
             sct.grab(sct.monitors[1])
+
+
+def test_rotated_monitor_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CGDisplayBounds() already accounts for the rotation, so its size is used as is."""
+    portrait = mss.darwin.CGRect((-1440, 0), (1440, 2560))
+
+    with mss.MSS() as sct:
+        assert isinstance(sct._impl, mss.darwin.MSSImplDarwin)  # For Mypy
+        monkeypatch.setattr(sct._impl.core, "CGDisplayBounds", lambda _: portrait)
+        # A reported rotation must not change the size
+        monkeypatch.setattr(sct._impl.core, "CGDisplayRotation", lambda _: 90.0, raising=False)
+        monitor = sct.monitors[1]
+
+    assert (monitor.left, monitor.top, monitor.width, monitor.height) == (-1440, 0, 1440, 2560)
 
 
 def test_scaling_on() -> None:
