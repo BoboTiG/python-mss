@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import math
 import sys
 import warnings
 from ctypes import (
@@ -23,6 +24,7 @@ from ctypes import (
     c_void_p,
 )
 from platform import mac_ver
+from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING
 
 from mss.base import MSS as _MSS
@@ -129,6 +131,9 @@ class MSSImplDarwin(MSSImplementation):
 
     :param max_displays: maximum number of displays to handle (default: 32).
     :type max_displays: int
+    :param grab_timeout: optional timeout in seconds for CoreGraphics capture
+        calls (default: ``None``, wait indefinitely).
+    :type grab_timeout: float | None
 
     .. seealso::
 
@@ -136,18 +141,34 @@ class MSSImplDarwin(MSSImplementation):
             Lists other parameters.
     """
 
-    __slots__ = {"core", "max_displays"}
+    __slots__ = {"core", "grab_timeout", "max_displays"}
 
-    def __init__(self, *, backend: str = "default", max_displays: int = 32) -> None:
+    def __init__(
+        self,
+        *,
+        backend: str = "default",
+        max_displays: int = 32,
+        grab_timeout: float | None = None,
+    ) -> None:
         super().__init__()
 
         if backend != "default":
             msg = 'The only valid backend on this platform is "default".'
             raise ScreenShotError(msg)
 
+        if grab_timeout is not None and (
+            isinstance(grab_timeout, bool)
+            or not isinstance(grab_timeout, (int, float))
+            or not math.isfinite(grab_timeout)
+            or grab_timeout <= 0
+        ):
+            msg = "grab_timeout must be a positive finite number or None."
+            raise ValueError(msg)
+
         # max_displays is only used by monitors(), while the lock is held.
         #: Maximum number of displays to handle.
         self.max_displays = max_displays
+        self.grab_timeout: float | None = float(grab_timeout) if grab_timeout is not None else None
 
         self._init_library()
         self._set_cfunctions()
@@ -226,12 +247,61 @@ class MSSImplDarwin(MSSImplementation):
 
         return monitors
 
+    def _create_image(self, rect: CGRect) -> Any:
+        """Call ``CGWindowListCreateImage``, optionally enforcing ``self.grab_timeout``."""
+        core = self.core
+        image_options = IMAGE_OPTIONS
+        if self.grab_timeout is None:
+            return core.CGWindowListCreateImage(rect, 1, 0, image_options)
+
+        result: list[Any] = [None]
+        error: list[BaseException | None] = [None]
+        done = Event()
+        state_lock = Lock()
+        timed_out = False
+
+        def _capture() -> None:
+            try:
+                image_ref = core.CGWindowListCreateImage(rect, 1, 0, image_options)
+            except BaseException as exc:  # noqa: BLE001
+                with state_lock:
+                    if not timed_out:
+                        error[0] = exc
+                        done.set()
+                return
+
+            with state_lock:
+                if timed_out:
+                    release_late = True
+                else:
+                    result[0] = image_ref
+                    release_late = False
+                    done.set()
+
+            if release_late and image_ref:
+                core.CFRelease(image_ref)
+
+        worker = Thread(target=_capture, daemon=True)
+        worker.start()
+
+        if not done.wait(self.grab_timeout):
+            with state_lock:
+                if not done.is_set():
+                    timed_out = True
+                    msg = f"CoreGraphics.CGWindowListCreateImage() timed out after {self.grab_timeout}s."
+                    raise ScreenShotError(msg)
+
+        if error[0] is not None:
+            raise error[0]
+
+        return result[0]
+
     def grab(self, region: Region, /) -> tuple[bytearray, Size]:
         """Retrieve all pixels from a capture region. Pixels have to be RGB."""
         core = self.core
         rect = CGRect((region.left, region.top), (region.width, region.height))
 
-        image_ref = core.CGWindowListCreateImage(rect, 1, 0, IMAGE_OPTIONS)
+        image_ref = self._create_image(rect)
         if not image_ref:
             msg = "CoreGraphics.CGWindowListCreateImage() failed."
             raise ScreenShotError(msg)

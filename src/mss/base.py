@@ -179,6 +179,10 @@ class MSS:
         :envvar:`$DISPLAY`.  (GNU/Linux only)
     :param max_displays: Maximum number of displays to enumerate.
         Optional, default 32.  (macOS only).
+    :param grab_timeout: Maximum time in seconds to wait for a
+        CoreGraphics screenshot capture before raising
+        :exc:`~mss.exception.ScreenShotError`.  Optional, default
+        ``None`` (no timeout).  (macOS only).
 
     .. versionadded:: 8.0.0
         ``compression_level``, ``display``, ``max_displays``, and
@@ -186,6 +190,9 @@ class MSS:
 
     .. versionadded:: 10.2.0
         ``backend`` keyword argument.
+
+    .. versionadded:: 11.0.0
+        ``grab_timeout`` keyword argument.
     """
 
     # We want to:
@@ -200,8 +207,9 @@ class MSS:
     _PD_WITH_CURSOR = _PlatformSpecific(False)  # noqa: FBT003
     _PD_DISPLAY = _PlatformSpecific(None)
     _PD_MAX_DISPLAYS = _PlatformSpecific(32)
+    _PD_GRAB_TIMEOUT = _PlatformSpecific(None)
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         /,
         *,
@@ -210,6 +218,7 @@ class MSS:
         with_cursor: bool | _PlatformSpecific = _PD_WITH_CURSOR,
         display: bytes | str | _PlatformSpecific | None = _PD_DISPLAY,
         max_displays: int | _PlatformSpecific = _PD_MAX_DISPLAYS,
+        grab_timeout: float | _PlatformSpecific | None = _PD_GRAB_TIMEOUT,
     ) -> None:
         impl_kwargs = {}
 
@@ -218,6 +227,7 @@ class MSS:
             ("with_cursor", with_cursor, ["Linux"]),
             ("display", display, ["Linux"]),
             ("max_displays", max_displays, ["Darwin"]),
+            ("grab_timeout", grab_timeout, ["Darwin"]),
         ]:
             if isinstance(value, _PlatformSpecific):
                 continue
