@@ -46,6 +46,13 @@ def test_get_pixel(raw: bytes) -> None:
     with pytest.raises(ScreenShotError):
         image.pixel(image.width + 1, 12)
 
+    # Negative coordinates are out of range too; they must not wrap around
+    # to the opposite edge via Python's negative indexing.
+    with pytest.raises(ScreenShotError):
+        image.pixel(-1, 0)
+    with pytest.raises(ScreenShotError):
+        image.pixel(0, -1)
+
 
 def test_ctypes_pointers_from_bgra(raw: bytes) -> None:
     image = ScreenShot.from_size(bytearray(raw), 1024, 768)

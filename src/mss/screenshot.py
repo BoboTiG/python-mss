@@ -158,11 +158,10 @@ class ScreenShot:
 
         :returns: A tuple of (R, G, B) values.
         """
-        try:
-            return self.pixels[coord_y][coord_x]
-        except IndexError as exc:
+        if not (0 <= coord_x < self.width and 0 <= coord_y < self.height):
             msg = f"Pixel location ({coord_x}, {coord_y}) is out of range."
-            raise ScreenShotError(msg) from exc
+            raise ScreenShotError(msg)
+        return self.pixels[coord_y][coord_x]
 
     @property
     def rgb(self) -> memoryview:
