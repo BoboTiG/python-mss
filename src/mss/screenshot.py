@@ -28,6 +28,9 @@ Layout = Literal["HWC", "CHW"]
 class ScreenShot:
     """Screenshot object.
 
+    C-contiguous, multidimensional unsigned-byte BGRA input buffers are
+    exposed as one-dimensional byte views without copying the underlying data.
+
     .. note::
         A better name would have been *Image*, but to prevent collisions
         with PIL.Image, it has been decided to use *ScreenShot*.
@@ -62,6 +65,9 @@ class ScreenShot:
             "Data size does not match screenshot dimensions."
         )
         assert self._raw.format == "B", "Data format is not bytes."  # noqa: S101
+        if self._raw.ndim != 1:
+            # Pixel access and the public BGRA buffer use flat byte offsets.
+            self._raw = self._raw.cast("B")
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} pos={self.left},{self.top} size={self.width}x{self.height}>"
