@@ -4,6 +4,9 @@ Source: https://github.com/BoboTiG/python-mss.
 
 import ctypes.util
 import platform
+import threading
+import time
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -82,3 +85,82 @@ def test_scaling_on() -> None:
         # Retina resolution, i.e.: scaling is on
         with patch.object(mss.darwin, "IMAGE_OPTIONS", 0):
             assert sct.grab(region).size[0] in {1, 2}  # 1 on the CI, 2 for all other the world
+
+
+def test_grab_timeout_raises_and_releases_late_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stalled CoreGraphics capture must fail fast at grab_timeout and release any late image."""
+    region = {"top": 0, "left": 0, "width": 1, "height": 1}
+    unblock_capture = threading.Event()
+    released = threading.Event()
+    released_handles: list[Any] = []
+    fake_image_ref = 0x1234
+
+    def slow_create_image(*_args: Any) -> int:
+        unblock_capture.wait(timeout=5.0)
+        return fake_image_ref
+
+    def fake_cfrelease(handle: Any) -> None:
+        released_handles.append(handle)
+        released.set()
+
+    with mss.MSS(grab_timeout=0.05) as sct:
+        assert isinstance(sct._impl, mss.darwin.MSSImplDarwin)  # For Mypy
+        monkeypatch.setattr(sct._impl.core, "CGWindowListCreateImage", slow_create_image)
+        monkeypatch.setattr(sct._impl.core, "CFRelease", fake_cfrelease)
+
+        start = time.monotonic()
+        with pytest.raises(ScreenShotError, match=r"timed out"):
+            sct.grab(region)
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 1.0
+
+        # Allow the stalled CoreGraphics call to finish and verify the late CGImageRef is released.
+        unblock_capture.set()
+        assert released.wait(timeout=2.0)
+        assert released_handles == [fake_image_ref]
+
+
+def test_grab_timeout_succeeds_before_deadline() -> None:
+    """Real CoreGraphics capture succeeds normally when grab_timeout is configured."""
+    region = {"top": 0, "left": 0, "width": 1, "height": 1}
+
+    with mss.MSS(grab_timeout=5.0) as sct:
+        shot = sct.grab(region)
+        assert shot.size == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -1, -0.01, float("nan"), float("inf"), float("-inf"), threading.TIMEOUT_MAX * 2, 1e300, True, False],
+)
+def test_grab_timeout_validation(bad_timeout: Any) -> None:
+    """Invalid grab_timeout values must be rejected with ValueError."""
+    with pytest.raises(ValueError, match=r"grab_timeout"):
+        mss.MSS(grab_timeout=bad_timeout)
+
+
+def test_grab_timeout_null_image_raises_screenshot_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Null CGImageRef returned within timeout still raises ScreenShotError."""
+    region = {"top": 0, "left": 0, "width": 1, "height": 1}
+
+    with mss.MSS(grab_timeout=1.0) as sct:
+        assert isinstance(sct._impl, mss.darwin.MSSImplDarwin)  # For Mypy
+        monkeypatch.setattr(sct._impl.core, "CGWindowListCreateImage", lambda *_: None)
+        with pytest.raises(ScreenShotError, match=r"failed"):
+            sct.grab(region)
+
+
+def test_grab_timeout_propagates_capture_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exceptions raised by CGWindowListCreateImage propagate when grab_timeout is set."""
+    region = {"top": 0, "left": 0, "width": 1, "height": 1}
+
+    def boom(*_args: Any) -> None:
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    with mss.MSS(grab_timeout=1.0) as sct:
+        assert isinstance(sct._impl, mss.darwin.MSSImplDarwin)  # For Mypy
+        monkeypatch.setattr(sct._impl.core, "CGWindowListCreateImage", boom)
+        with pytest.raises(RuntimeError, match="boom"):
+            sct.grab(region)
