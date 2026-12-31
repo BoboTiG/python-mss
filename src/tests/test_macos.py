@@ -132,7 +132,7 @@ def test_grab_timeout_succeeds_before_deadline() -> None:
 
 @pytest.mark.parametrize(
     "bad_timeout",
-    [0, -1, -0.01, float("nan"), float("inf"), float("-inf"), True, False],
+    [0, -1, -0.01, float("nan"), float("inf"), float("-inf"), threading.TIMEOUT_MAX * 2, 1e300, True, False],
 )
 def test_grab_timeout_validation(bad_timeout: Any) -> None:
     """Invalid grab_timeout values must be rejected with ValueError."""

@@ -24,7 +24,7 @@ from ctypes import (
     c_void_p,
 )
 from platform import mac_ver
-from threading import Event, Lock, Thread
+from threading import TIMEOUT_MAX, Event, Lock, Thread
 from typing import TYPE_CHECKING
 
 from mss.base import MSS as _MSS
@@ -160,9 +160,9 @@ class MSSImplDarwin(MSSImplementation):
             isinstance(grab_timeout, bool)
             or not isinstance(grab_timeout, (int, float))
             or not math.isfinite(grab_timeout)
-            or grab_timeout <= 0
+            or not 0 < grab_timeout <= TIMEOUT_MAX
         ):
-            msg = "grab_timeout must be a positive finite number or None."
+            msg = f"grab_timeout must be None or a positive number of seconds no greater than {TIMEOUT_MAX}."
             raise ValueError(msg)
 
         # max_displays is only used by monitors(), while the lock is held.
